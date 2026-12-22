@@ -112,12 +112,12 @@ pub fn normal_count(model: &Model, target: Target) -> usize {
 }
 
 /// The object's blend of `channel` at every parameter's default: the base
-/// its shapes are differences from. None when its binding does not cover
-/// the defaults. A colour the object does not have is neutral.
+/// its shapes are differences from (see `blend::base_corners`). A colour the
+/// object does not have is neutral.
 pub fn base(model: &Model, target: Target, channel: Channel) -> Option<Vec<f32>> {
     let (pool, n) = normal_pool(model, target, channel)?;
     if pool.is_empty() {
-        // a colour the object does not have: neutral, if the defaults are keyed
+        // a colour the object does not have: neutral
         let neutral = if channel == Channel::Multiply { 1.0 } else { 0.0 };
         return default_blend(model, binding(model, target)?, &[], 0).map(|_| vec![neutral; n]);
     }
@@ -125,13 +125,12 @@ pub fn base(model: &Model, target: Target, channel: Channel) -> Option<Vec<f32>>
 }
 
 /// A pool's blend (`n` floats per keyform) at every parameter's default,
-/// for anything with a binding. None when the binding does not cover the
-/// defaults.
+/// for anything with a binding (see `blend::base_corners`).
 pub fn default_blend(model: &Model, b: &Binding, pool: &[f32], n: usize) -> Option<Vec<f32>> {
     let mut corners = Vec::new();
-    let at_default = blend::corners(
+    let at_default = blend::base_corners(
         b,
-        |p| model.parameters.get(p).map_or(0.0, |q| q.default),
+        &model.parameters,
         |p| {
             let snap = 0.1f32.powi(model.parameters.get(p).map_or(3, |q| q.decimals).clamp(0, 10));
             (snap, snap * 1.5)

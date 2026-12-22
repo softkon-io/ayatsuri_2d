@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+### Fixed
+- **Blend shapes on parts that are off by default.** Hair, clothes and
+  other art that a parameter swaps in lost its blend shapes when its keys
+  leave out the parameter's default, so parts coloured by them stayed
+  black. They work now, in the editor and in the runtime.
+
 ## 0.6.6 (2026-12-21)
 ### Added
 - **New IK, Spine style.** Pick the bones of one chain (any order) and

@@ -954,9 +954,8 @@ impl Puppet {
 
     /// Add a mesh's blend shapes onto `out`, its blend at the current
     /// values: each shape's weighted difference from the base form, the
-    /// mesh's blend at every parameter's default, made in `base`. A mesh
-    /// whose binding does not cover the defaults has no base form and so no
-    /// blend shapes (Cubism requires the defaults keyed).
+    /// mesh's blend at every parameter's default, made in `base` (see
+    /// `blend::base_corners` for a mesh that is off at the defaults).
     fn add_blend_shapes(
         params: &[Parameter],
         m: &ArtMesh,
@@ -971,9 +970,9 @@ impl Puppet {
         }
         let len = out.len();
         let Some(base) = base.get_mut(..len) else { return };
-        let at_default = blend::corners(
+        let at_default = blend::base_corners(
             &m.binding,
-            |p| params.get(p).map_or(0.0, |q| q.default),
+            params,
             |p| eps.get(p).copied().unwrap_or((0.001, 0.0015)),
             corners,
         );
@@ -999,9 +998,7 @@ impl Puppet {
 
     /// Add what `shapes` put on one channel onto `out` (the object's
     /// blend of that channel now): their weighted differences from the
-    /// object's blend at every parameter's default, made in `base`. An
-    /// object whose binding does not cover the defaults has no base and so
-    /// no blend shapes, as for meshes.
+    /// object's blend at every parameter's default, made in `base`.
     #[allow(clippy::too_many_arguments)]
     fn add_shapes(
         params: &[Parameter],
@@ -1020,9 +1017,9 @@ impl Puppet {
         }
         let len = out.len();
         let Some(base) = base.get_mut(..len) else { return };
-        let at_default = blend::corners(
+        let at_default = blend::base_corners(
             binding,
-            |p| params.get(p).map_or(0.0, |q| q.default),
+            params,
             |p| eps.get(p).copied().unwrap_or((0.001, 0.0015)),
             corners,
         );
@@ -1053,9 +1050,9 @@ impl Puppet {
         if !mul_shaped && !scr_shaped {
             return t;
         }
-        let at_default = blend::corners(
+        let at_default = blend::base_corners(
             binding,
-            |p| params.get(p).map_or(0.0, |q| q.default),
+            params,
             |p| eps.get(p).copied().unwrap_or((0.001, 0.0015)),
             shape_corners,
         );
@@ -2448,6 +2445,26 @@ mod tests {
         // the editor's local probe sees the same points
         let local = p.mesh_local_positions(0).unwrap_or_default();
         assert!((local[1] - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn blend_shapes_work_on_a_mesh_that_is_off_at_the_defaults() {
+        // the mesh is keyed on 1..2 only, and ParamX's default is 0
+        let mut model = smile_model();
+        model.parameters[0].max = 2.0;
+        let mesh = &mut model.art_meshes[0];
+        mesh.binding.axes[0].keys = vec![1.0, 2.0];
+        mesh.multiply = vec![0.0; 6];
+        mesh.blend_shapes[0].multiply = vec![1.0, 0.0, 0.0];
+        let mut p = Puppet::new(model);
+        p.set_value(0, 1.5);
+        p.set_value(1, 0.5);
+        p.update();
+        let d: Vec<_> = p.drawables().collect();
+        assert_eq!(d[0].color.multiply, [0.5, 0.0, 0.0]);
+        // half of ParamX's move across, half of the smile's 3 down
+        assert!((d[0].positions[0] - 0.5).abs() < 1e-6);
+        assert!((d[0].positions[1] - 1.5).abs() < 1e-6);
     }
 
     /// A blend shape parameter S (0..1) beside the normal ones.

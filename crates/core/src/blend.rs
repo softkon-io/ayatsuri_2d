@@ -6,7 +6,7 @@
 //! shorter than `interp_eps` does not interpolate, and a value outside the key
 //! range disables the object rather than clamping.
 
-use ayatsuri_format::model::{Binding, CurveKind};
+use ayatsuri_format::model::{Binding, CurveKind, Parameter};
 
 /// Where a value sits on one axis's keys.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -184,6 +184,28 @@ pub fn corners(
         index_stride = index_stride.saturating_mul(axis.keys.len().max(1));
     }
     true
+}
+
+/// The corners at every parameter's default: the base form that blend shapes
+/// are differences from. A default outside an axis's keys counts as the key
+/// nearest to it, so an object that is off at the defaults (a part that a
+/// parameter swaps in) keeps its blend shapes when it is on. Returns false
+/// only for an axis with no keys.
+pub fn base_corners(
+    binding: &Binding,
+    params: &[Parameter],
+    eps_of: impl Fn(usize) -> (f32, f32),
+    out: &mut Vec<Corner>,
+) -> bool {
+    let default_of = |p: usize| {
+        let default = params.get(p).map_or(0.0, |q| q.default);
+        let axis = binding.axes.iter().find(|a| a.parameter as usize == p);
+        match axis.and_then(|a| Some((*a.keys.first()?, *a.keys.last()?))) {
+            Some((first, last)) => default.max(first).min(last),
+            None => default,
+        }
+    };
+    corners(binding, default_of, eps_of, out)
 }
 
 #[cfg(test)]

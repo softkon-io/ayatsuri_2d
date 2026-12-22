@@ -370,14 +370,14 @@ fn is_blend_shape(model: &Model, param: usize) -> bool {
 }
 
 /// A mesh's blend at every parameter's default: the form its blend shapes
-/// are differences from. None when its binding does not cover the defaults.
+/// are differences from (see `blend::base_corners`).
 pub fn base_form(model: &Model, mesh: usize) -> Option<Vec<f32>> {
     let m = model.art_meshes.get(mesh)?;
     let stride = (m.vertex_count as usize).saturating_mul(2);
     let mut corners = Vec::new();
-    let at_default = blend::corners(
+    let at_default = blend::base_corners(
         &m.binding,
-        |p| model.parameters.get(p).map_or(0.0, |q| q.default),
+        &model.parameters,
         |p| {
             let snap = 0.1f32.powi(model.parameters.get(p).map_or(3, |q| q.decimals).clamp(0, 10));
             (snap, snap * 1.5)
@@ -3335,12 +3335,7 @@ fn base_weight(params: &[ayatsuri_format::model::Parameter], binding: &Binding, 
         (snap, snap * 1.5)
     };
     let mut corners = Vec::new();
-    if !crate::blend::corners(
-        binding,
-        |p| params.get(p).map_or(0.0, |q| q.default),
-        eps,
-        &mut corners,
-    ) {
+    if !crate::blend::base_corners(binding, params, eps, &mut corners) {
         return 0.0;
     }
     corners.iter().filter(|c| c.0 == k).map(|c| c.1).sum()
