@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased
+### Added
+- **Players can leave what nobody sees where it was**
+  (`Puppet::set_only_seen` in the runtime, off by default): fully clear
+  meshes, and the deformers that only they hang from. A model with
+  clothes to choose from moves in about half the time.
+
 ### Fixed
 - **Blend shapes on parts that are off by default.** Hair, clothes and
   other art that a parameter swaps in lost its blend shapes when its keys

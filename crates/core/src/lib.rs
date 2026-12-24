@@ -39,7 +39,7 @@ pub mod sphere;
 pub mod stroke_mesh;
 
 use ayatsuri_format::model::{
-    ArtMesh, Blend, BlendShape, BoneData, DeformerKind, Model, Parameter, RotationData,
+    AlphaBlend, ArtMesh, Blend, BlendShape, BoneData, DeformerKind, Model, Parameter, RotationData,
 };
 use deform::{
     Affine, Parent, Rotation, Vec2, resolve_bone, resolve_under, rotation_transform,
@@ -120,6 +120,16 @@ pub struct Puppet {
     render_order: Vec<u32>,
     /// Meshes other meshes clip by; they keep evaluating while hidden.
     mask_source: Vec<bool>,
+    /// What nobody sees is left where it was (see `set_only_seen`).
+    only_seen: bool,
+    /// Per mesh: kept in its place even while nobody sees it.
+    mesh_followed: Vec<bool>,
+    /// Per mesh and per deformer: whether this frame needs its place.
+    mesh_wanted: Vec<bool>,
+    def_wanted: Vec<bool>,
+    /// Per mesh: the lowest mesh it is glued to, through others too, or
+    /// itself.
+    glue_root: Vec<u32>,
     // draw-order-group sort workspace, sized at load
     dog_first: Vec<i32>,
     dog_last: Vec<i32>,
@@ -147,6 +157,40 @@ pub struct Puppet {
     /// Tells this puppet's model apart from any other one loaded this run,
     /// so scratch copies know when to rebuild.
     id: u64,
+}
+
+/// For each mesh, the lowest one it is glued to, through others too, or
+/// itself.
+fn glue_roots(model: &Model) -> Vec<u32> {
+    fn root(roots: &mut [u32], mut mesh: u32) -> Option<u32> {
+        loop {
+            let up = *roots.get(mesh as usize)?;
+            if up == mesh {
+                return Some(mesh);
+            }
+            // half the way up for the next one that asks
+            let above = *roots.get(up as usize)?;
+            *roots.get_mut(mesh as usize)? = above;
+            mesh = above;
+        }
+    }
+    let mut roots: Vec<u32> = (0..model.art_meshes.len() as u32).collect();
+    for glue in &model.glues {
+        let (a, b) = (root(&mut roots, glue.art_mesh_a), root(&mut roots, glue.art_mesh_b));
+        if let (Some(a), Some(b)) = (a, b)
+            && let Some(up) = roots.get_mut(a.max(b) as usize)
+        {
+            *up = a.min(b);
+        }
+    }
+    for mesh in 0..roots.len() as u32 {
+        if let Some(top) = root(&mut roots, mesh)
+            && let Some(slot) = roots.get_mut(mesh as usize)
+        {
+            *slot = top;
+        }
+    }
+    roots
 }
 
 /// The next puppet's id.
@@ -200,6 +244,7 @@ impl Cache {
         })
     }
 
+    /// The mesh has to be made from these now.
     fn remember_mesh(
         &mut self,
         mi: usize,
@@ -216,7 +261,7 @@ impl Cache {
             seen.extend(shape_inputs(values, shapes));
         }
         if let Some(m) = self.mesh_made.get_mut(mi) {
-            *m = true;
+            *m = false;
         }
     }
 }
@@ -242,7 +287,7 @@ struct Cache {
     /// False after an in-place keyform edit, until the next full update.
     valid: bool,
     def_corners: Vec<Vec<blend::Corner>>,
-    /// Made from `def_corners` and still standing.
+    /// Made from `def_corners`, under the parent as it was then.
     def_made: Vec<bool>,
     /// Changed this frame: children redo theirs.
     def_moved: Vec<bool>,
@@ -460,6 +505,11 @@ impl Puppet {
             mesh_user_visible: vec![true; n_meshes],
             render_order: (0..n_meshes as u32).collect(),
             mask_source,
+            only_seen: false,
+            mesh_followed: vec![false; n_meshes],
+            mesh_wanted: vec![true; n_meshes],
+            def_wanted: vec![true; n_defs],
+            glue_root: glue_roots(&model),
             corners: Vec::with_capacity(max_corners),
             scratch: vec![0.0; max_grid.max(max_mesh)],
             base_scratch: vec![0.0; max_grid.max(max_mesh).max(3)],
@@ -471,7 +521,8 @@ impl Puppet {
         // every bone at rest: the deformers once at the defaults
         puppet.resolve_params();
         puppet.update_parts();
-        puppet.update_deformers();
+        puppet.blend_deformers();
+        puppet.place_deformers();
         let rest = |di: usize| puppet.bone_state(di);
         puppet.skinning = bones::Skinning::new(&puppet.model, rest);
         puppet
@@ -828,9 +879,12 @@ impl Puppet {
     pub fn update(&mut self) {
         self.resolve_params();
         self.update_parts();
-        self.update_deformers();
+        self.blend_deformers();
+        self.blend_meshes();
+        self.find_wanted();
+        self.place_deformers();
         self.update_joints();
-        self.update_meshes();
+        self.place_meshes();
         self.apply_glues();
         self.sort_render_order();
         self.cache.valid = true;
@@ -841,6 +895,33 @@ impl Puppet {
     /// check skipped work against a full pass.
     pub fn invalidate_cache(&mut self) {
         self.cache.valid = false;
+    }
+
+    /// Leave what nobody sees where it was: fully clear meshes, and the
+    /// deformers that only they or hidden meshes hang from. A model with
+    /// outfits to choose from has many of them. `mesh_geometry` and the
+    /// state of deformers are out of date for those, so this is for players
+    /// and not for editors.
+    ///
+    /// What is drawn stays the same, but for what is clipped by or glued to
+    /// a hidden mesh that cannot be made now: one outside its keys, under a
+    /// hidden deformer, or that clips nothing. It is where it was last
+    /// needed and not where it was last shown.
+    ///
+    /// Does nothing on a model with skinned meshes or IK, whose joints read
+    /// all of the deformers.
+    pub fn set_only_seen(&mut self, on: bool) {
+        self.only_seen = on && self.skinning.now.is_empty() && self.ik.is_empty();
+        self.mesh_wanted.fill(true);
+        self.def_wanted.fill(true);
+    }
+
+    /// Keep a mesh in its place even while nobody sees it, for something
+    /// that hangs from it.
+    pub fn follow_mesh(&mut self, mesh: usize) {
+        if let Some(f) = self.mesh_followed.get_mut(mesh) {
+            *f = true;
+        }
     }
 
     fn resolve_params(&mut self) {
@@ -1166,10 +1247,10 @@ impl Puppet {
         v2(io[0], io[1])
     }
 
-    fn update_deformers(&mut self) {
+    /// What every deformer looks like and is made from; `place_deformers`
+    /// makes it.
+    fn blend_deformers(&mut self) {
         let mut corners = core::mem::take(&mut self.corners);
-        let mut scratch = core::mem::take(&mut self.scratch);
-        let mut ik_scratch = core::mem::take(&mut self.ik_scratch);
 
         for di in 0..self.model.deformers.len() {
             let Some(d) = self.model.deformers.get(di) else { break };
@@ -1207,92 +1288,140 @@ impl Puppet {
                 continue;
             }
 
-            let local = self.def_local.get(di).copied().unwrap_or(0) as usize;
-            let parent = d.parent_deformer.map(|p| p as usize);
-            let parent_opacity =
-                parent.map_or(1.0, |p| self.def_opacity.get(p).copied().unwrap_or(1.0));
-            // the same weights over the same parent: last frame's geometry stands
-            let parent_moved =
-                parent.is_some_and(|p| self.cache.def_moved.get(p).copied().unwrap_or(true));
             let same = self.cache.valid
-                && !parent_moved
-                && self.cache.def_made.get(di).copied().unwrap_or(false)
                 && self.cache.def_corners.get(di).is_some_and(|c| *c == corners)
-                && self.cache.def_shapes_same(di, &d.blend_shapes, &self.values)
-                && !self.cache.def_ik.get(di).copied().unwrap_or(false);
-            if let Some(m) = self.cache.def_moved.get_mut(di) {
-                *m = !same;
-            }
+                && self.cache.def_shapes_same(di, &d.blend_shapes, &self.values);
             if !same {
                 self.cache.remember_def_shapes(di, &d.blend_shapes, &self.values);
                 if let Some(c) = self.cache.def_corners.get_mut(di) {
                     c.clone_from(&corners);
                 }
                 if let Some(m) = self.cache.def_made.get_mut(di) {
-                    *m = true;
+                    *m = false;
                 }
             }
 
+            let parent = d.parent_deformer.map(|p| p as usize);
+            let parent_opacity =
+                parent.map_or(1.0, |p| self.def_opacity.get(p).copied().unwrap_or(1.0));
+            let own_opacity = match &d.kind {
+                DeformerKind::Warp(w) => &w.opacities,
+                DeformerKind::Rotation(r) | DeformerKind::Bone(BoneData { rotation: r, .. }) => {
+                    &r.opacities
+                }
+            };
+            if let Some(o) = self.def_opacity.get_mut(di) {
+                *o = Self::blend_scalar(&corners, own_opacity) * parent_opacity;
+            }
+            // blend shapes on opacity land on the deformer's own, under its parent's
+            if blendshape::shapes_any(&d.blend_shapes, blendshape::Channel::Opacity) {
+                let mut delta = [0.0f32];
+                // the shapes add to zero here: only their difference is wanted
+                Self::add_shapes(
+                    &self.model.parameters,
+                    &self.eps,
+                    &self.values,
+                    &d.binding,
+                    &d.blend_shapes,
+                    blendshape::Channel::Opacity,
+                    own_opacity,
+                    &mut self.shape_corners,
+                    &mut self.base_scratch,
+                    &mut delta,
+                );
+                if let Some(o) = self.def_opacity.get_mut(di) {
+                    *o = (*o + delta[0] * parent_opacity).clamp(0.0, 1.0);
+                }
+            }
+            let parent_color = parent.map_or(color::Tint::NEUTRAL, |p| {
+                self.def_color.get(p).copied().unwrap_or_default()
+            });
+            let own = Self::shaped_tint(
+                &self.model.parameters,
+                &self.eps,
+                &self.values,
+                &corners,
+                &d.binding,
+                &d.multiply,
+                &d.screen,
+                &d.blend_shapes,
+                &mut self.shape_corners,
+            );
+            if let Some(c) = self.def_color.get_mut(di) {
+                *c = own.under(parent_color);
+            }
+        }
+
+        self.corners = corners;
+    }
+
+    /// Where the deformers are that this frame needs, parents first.
+    fn place_deformers(&mut self) {
+        let mut scratch = core::mem::take(&mut self.scratch);
+        let mut ik_scratch = core::mem::take(&mut self.ik_scratch);
+
+        for di in 0..self.model.deformers.len() {
+            let Some(d) = self.model.deformers.get(di) else { break };
+            if !self.def_enabled.get(di).copied().unwrap_or(false) {
+                continue;
+            }
+            // the same weights over the same parent: last frame's geometry stands
+            let parent = d.parent_deformer.map(|p| p as usize);
+            let parent_moved =
+                parent.is_some_and(|p| self.cache.def_moved.get(p).copied().unwrap_or(true));
+            let same = !parent_moved
+                && self.cache.def_made.get(di).copied().unwrap_or(false)
+                && !self.cache.def_ik.get(di).copied().unwrap_or(false);
+            if let Some(m) = self.cache.def_moved.get_mut(di) {
+                *m = !same;
+            }
+            if same {
+                continue;
+            }
+            let wanted = self.def_wanted.get(di).copied().unwrap_or(true);
+            if let Some(m) = self.cache.def_made.get_mut(di) {
+                *m = wanted;
+            }
+            if !wanted {
+                continue;
+            }
+
+            let local = self.def_local.get(di).copied().unwrap_or(0) as usize;
+            let corners =
+                self.cache.def_corners.get_mut(di).map(core::mem::take).unwrap_or_default();
             match &d.kind {
                 DeformerKind::Warp(w) => {
-                    if !same {
-                        let len = self.warp_grid_len.get(local).copied().unwrap_or(0);
-                        Self::blend_positions(&corners, &w.positions, len, &mut scratch);
-                        if let Some(grid) = scratch.get_mut(..len) {
-                            Self::add_shapes(
-                                &self.model.parameters,
-                                &self.eps,
-                                &self.values,
-                                &d.binding,
-                                &d.blend_shapes,
-                                blendshape::Channel::Positions,
-                                &w.positions,
-                                &mut self.shape_corners,
-                                &mut self.base_scratch,
-                                grid,
-                            );
-                        }
-                        if let Some(p) = parent
-                            && let Some(io) = scratch.get_mut(..len)
-                        {
-                            self.apply_deformer(p, io);
-                        }
-                        let off = self.warp_grid_off.get(local).copied().unwrap_or(0);
-                        if let (Some(dst), Some(src)) = (
-                            self.warp_grid.get_mut(off..off.saturating_add(len)),
-                            scratch.get(..len),
-                        ) {
-                            dst.copy_from_slice(src);
-                        }
+                    let len = self.warp_grid_len.get(local).copied().unwrap_or(0);
+                    Self::blend_positions(&corners, &w.positions, len, &mut scratch);
+                    if let Some(grid) = scratch.get_mut(..len) {
+                        Self::add_shapes(
+                            &self.model.parameters,
+                            &self.eps,
+                            &self.values,
+                            &d.binding,
+                            &d.blend_shapes,
+                            blendshape::Channel::Positions,
+                            &w.positions,
+                            &mut self.shape_corners,
+                            &mut self.base_scratch,
+                            grid,
+                        );
                     }
-                    let opacity = Self::blend_scalar(&corners, &w.opacities);
-                    if let Some(o) = self.def_opacity.get_mut(di) {
-                        *o = opacity * parent_opacity;
+                    if let Some(p) = parent
+                        && let Some(io) = scratch.get_mut(..len)
+                    {
+                        self.apply_deformer(p, io);
+                    }
+                    let off = self.warp_grid_off.get(local).copied().unwrap_or(0);
+                    if let (Some(dst), Some(src)) =
+                        (self.warp_grid.get_mut(off..off.saturating_add(len)), scratch.get(..len))
+                    {
+                        dst.copy_from_slice(src);
                     }
                     let scale =
                         parent.map_or(1.0, |p| self.def_scale.get(p).copied().unwrap_or(1.0));
                     if let Some(s) = self.def_scale.get_mut(di) {
                         *s = scale;
-                    }
-                }
-                DeformerKind::Rotation(r) | DeformerKind::Bone(BoneData { rotation: r, .. })
-                    if same =>
-                {
-                    // the resolved rotation stands; opacity can still fade
-                    let opacity = Self::blend_scalar(&corners, &r.opacities);
-                    // a bone's resolved scale, not the x scale its overlay
-                    // rotation keeps (they differ when its axes scale apart)
-                    let scale = match &d.kind {
-                        DeformerKind::Bone(_) => {
-                            self.bone_world.get(local).map_or(1.0, |b| b.scale)
-                        }
-                        _ => self.rot.get(local).map_or(1.0, |r| r.scale),
-                    };
-                    if let Some(s) = self.def_scale.get_mut(di) {
-                        *s = scale;
-                    }
-                    if let Some(o) = self.def_opacity.get_mut(di) {
-                        *o = opacity * parent_opacity;
                     }
                 }
                 DeformerKind::Rotation(r) => {
@@ -1309,7 +1438,6 @@ impl Puppet {
                     if let Some(slot) = self.bone_local.get_mut(local) {
                         *slot = deform::Bone::of(&rot);
                     }
-                    let opacity = Self::blend_scalar(&corners, &r.opacities);
                     if let Some(p) = parent {
                         let parent_is_rotation = self
                             .model
@@ -1324,9 +1452,6 @@ impl Puppet {
                     }
                     if let Some(s) = self.def_scale.get_mut(di) {
                         *s = rot.scale;
-                    }
-                    if let Some(o) = self.def_opacity.get_mut(di) {
-                        *o = opacity * parent_opacity;
                     }
                     if let Some(slot) = self.rot.get_mut(local) {
                         *slot = rot;
@@ -1375,13 +1500,9 @@ impl Puppet {
                     if let Some(slot) = self.bone_local.get_mut(local) {
                         *slot = own;
                     }
-                    let opacity = Self::blend_scalar(&corners, &b.rotation.opacities);
                     let resolved = self.resolve_bone_at(di, &own);
                     if let Some(s) = self.def_scale.get_mut(di) {
                         *s = resolved.scale;
-                    }
-                    if let Some(o) = self.def_opacity.get_mut(di) {
-                        *o = opacity * parent_opacity;
                     }
                     if let Some(slot) = self.rot.get_mut(local) {
                         *slot = resolved.rotation;
@@ -1391,52 +1512,11 @@ impl Puppet {
                     }
                 }
             }
-            // blend shapes on opacity land on the deformer's own, under its parent's
-            let own_opacity = match &d.kind {
-                DeformerKind::Warp(w) => &w.opacities,
-                DeformerKind::Rotation(r) | DeformerKind::Bone(BoneData { rotation: r, .. }) => {
-                    &r.opacities
-                }
-            };
-            if blendshape::shapes_any(&d.blend_shapes, blendshape::Channel::Opacity) {
-                let mut delta = [0.0f32];
-                // the shapes add to zero here: only their difference is wanted
-                Self::add_shapes(
-                    &self.model.parameters,
-                    &self.eps,
-                    &self.values,
-                    &d.binding,
-                    &d.blend_shapes,
-                    blendshape::Channel::Opacity,
-                    own_opacity,
-                    &mut self.shape_corners,
-                    &mut self.base_scratch,
-                    &mut delta,
-                );
-                if let Some(o) = self.def_opacity.get_mut(di) {
-                    *o = (*o + delta[0] * parent_opacity).clamp(0.0, 1.0);
-                }
-            }
-            let parent_color = parent.map_or(color::Tint::NEUTRAL, |p| {
-                self.def_color.get(p).copied().unwrap_or_default()
-            });
-            let own = Self::shaped_tint(
-                &self.model.parameters,
-                &self.eps,
-                &self.values,
-                &corners,
-                &d.binding,
-                &d.multiply,
-                &d.screen,
-                &d.blend_shapes,
-                &mut self.shape_corners,
-            );
-            if let Some(c) = self.def_color.get_mut(di) {
-                *c = own.under(parent_color);
+            if let Some(c) = self.cache.def_corners.get_mut(di) {
+                *c = corners;
             }
         }
 
-        self.corners = corners;
         self.scratch = scratch;
         self.ik_scratch = ik_scratch;
     }
@@ -1691,10 +1771,9 @@ impl Puppet {
         Some((root_sign * mix * r.to_degrees(), child_sign * mix * k.to_degrees(), stretch))
     }
 
-    fn update_meshes(&mut self) {
+    /// What every mesh looks like and is made from; `place_meshes` makes it.
+    fn blend_meshes(&mut self) {
         let mut corners = core::mem::take(&mut self.corners);
-        let mut mesh_pos = core::mem::take(&mut self.mesh_pos);
-        let mut scratch = core::mem::take(&mut self.scratch);
         let mut shape_corners = core::mem::take(&mut self.shape_corners);
 
         for mi in 0..self.model.art_meshes.len() {
@@ -1724,73 +1803,17 @@ impl Puppet {
             if let Some(v) = self.mesh_visible.get_mut(mi) {
                 *v = enabled;
             }
-            // the same weights over a parent that did not move: last frame's
-            // points stand (never for glued meshes, which glue moves after)
-            let parent_moved = m
-                .parent_deformer
-                .is_some_and(|p| self.cache.def_moved.get(p as usize).copied().unwrap_or(true));
             let same = self.cache.valid
-                && !parent_moved
-                && !self.cache.mesh_glued.get(mi).copied().unwrap_or(true)
-                && self.cache.mesh_made.get(mi).copied().unwrap_or(false)
                 && self.cache.mesh_corners.get(mi).is_some_and(|c| *c == corners)
-                && self.cache.mesh_shapes_same(mi, &m.blend_shapes, &self.values)
-                && !self.skin_moved(mi);
+                && self.cache.mesh_shapes_same(mi, &m.blend_shapes, &self.values);
+            if !same {
+                self.cache.remember_mesh(mi, &corners, &m.blend_shapes, &self.values);
+            }
             if !enabled {
                 if let Some(o) = self.mesh_opacity.get_mut(mi) {
                     *o = 0.0;
                 }
-                if corners.is_empty() {
-                    if let Some(made) = self.cache.mesh_made.get_mut(mi) {
-                        *made = false;
-                    }
-                    continue;
-                }
-                if !same {
-                    let len = (m.vertex_count as usize).saturating_mul(2);
-                    let off = self.mesh_pos_off.get(mi).copied().unwrap_or(0);
-                    if let Some(out) = mesh_pos.get_mut(off..off.saturating_add(len)) {
-                        Self::blend_positions(&corners, &m.positions, len, out);
-                        Self::add_blend_shapes(
-                            &self.model.parameters,
-                            m,
-                            &self.values,
-                            &self.eps,
-                            &mut shape_corners,
-                            &mut scratch,
-                            out,
-                        );
-                        self.apply_skin(mi, out);
-                        if let Some(pd) = m.parent_deformer {
-                            self.apply_deformer(pd as usize, out);
-                        }
-                    }
-                    self.cache.remember_mesh(mi, &corners, &m.blend_shapes, &self.values);
-                }
                 continue;
-            }
-
-            if !same {
-                let len = (m.vertex_count as usize).saturating_mul(2);
-                let off = self.mesh_pos_off.get(mi).copied().unwrap_or(0);
-                if let Some(out) = mesh_pos.get_mut(off..off.saturating_add(len)) {
-                    Self::blend_positions(&corners, &m.positions, len, out);
-                    Self::add_blend_shapes(
-                        &self.model.parameters,
-                        m,
-                        &self.values,
-                        &self.eps,
-                        &mut shape_corners,
-                        &mut scratch,
-                        out,
-                    );
-                    // own keyforms and blend shapes, then bones, then the parent
-                    self.apply_skin(mi, out);
-                    if let Some(pd) = m.parent_deformer {
-                        self.apply_deformer(pd as usize, out);
-                    }
-                }
-                self.cache.remember_mesh(mi, &corners, &m.blend_shapes, &self.values);
             }
 
             let mut opacity = Self::blend_scalar(&corners, &m.opacities);
@@ -1841,6 +1864,118 @@ impl Puppet {
         }
 
         self.corners = corners;
+        self.shape_corners = shape_corners;
+    }
+
+    /// What has to be in its place this frame: what is seen, what clips it
+    /// or is glued to it, and the deformers all of that hangs from.
+    fn find_wanted(&mut self) {
+        if !self.only_seen {
+            return;
+        }
+        let meshes = &self.model.art_meshes;
+        for (mi, wanted) in self.mesh_wanted.iter_mut().enumerate() {
+            *wanted = self.mesh_followed.get(mi).copied().unwrap_or(false);
+        }
+        for part in &self.model.parts {
+            for &mask in part.offscreen.iter().flat_map(|o| &o.masks) {
+                if let Some(w) = self.mesh_wanted.get_mut(mask as usize) {
+                    *w = true;
+                }
+            }
+        }
+        for (mi, m) in meshes.iter().enumerate() {
+            // this blend mode clears what is beneath it, however clear it is
+            let seen = self.mesh_opacity.get(mi).is_some_and(|o| *o > 0.0)
+                || Blend::of(m.blend, m.flags).alpha == AlphaBlend::Out;
+            if !seen {
+                continue;
+            }
+            let inherited = self.mesh_clip_and.get(mi).into_iter().flatten().flatten();
+            for &mesh in m.masks.iter().chain(inherited).chain([&(mi as u32)]) {
+                if let Some(w) = self.mesh_wanted.get_mut(mesh as usize) {
+                    *w = true;
+                }
+            }
+        }
+        // glue moves both sides, so one that is wanted needs all it is glued to
+        for (mi, &root) in self.glue_root.iter().enumerate() {
+            if self.mesh_wanted.get(mi).copied().unwrap_or(false)
+                && let Some(w) = self.mesh_wanted.get_mut(root as usize)
+            {
+                *w = true;
+            }
+        }
+        for (mi, &root) in self.glue_root.iter().enumerate() {
+            if self.mesh_wanted.get(root as usize).copied().unwrap_or(false)
+                && let Some(w) = self.mesh_wanted.get_mut(mi)
+            {
+                *w = true;
+            }
+        }
+
+        self.def_wanted.fill(false);
+        for (m, _) in meshes.iter().zip(&self.mesh_wanted).filter(|(_, wanted)| **wanted) {
+            // up to the first that another mesh already needs
+            let mut parent = m.parent_deformer;
+            while let Some(d) = parent.map(|p| p as usize)
+                && let Some(w) = self.def_wanted.get_mut(d)
+                && !*w
+            {
+                *w = true;
+                parent = self.model.deformers.get(d).and_then(|d| d.parent_deformer);
+            }
+        }
+    }
+
+    /// Where the meshes are that this frame needs.
+    fn place_meshes(&mut self) {
+        let mut mesh_pos = core::mem::take(&mut self.mesh_pos);
+        let mut scratch = core::mem::take(&mut self.scratch);
+        let mut shape_corners = core::mem::take(&mut self.shape_corners);
+
+        for mi in 0..self.model.art_meshes.len() {
+            let Some(m) = self.model.art_meshes.get(mi) else { break };
+            // the same weights over a parent that did not move: last frame's
+            // points stand (never for glued meshes, which glue moves after)
+            let parent_moved = m
+                .parent_deformer
+                .is_some_and(|p| self.cache.def_moved.get(p as usize).copied().unwrap_or(true));
+            let same = !parent_moved
+                && !self.cache.mesh_glued.get(mi).copied().unwrap_or(true)
+                && self.cache.mesh_made.get(mi).copied().unwrap_or(false)
+                && !self.skin_moved(mi);
+            if same {
+                continue;
+            }
+            let corners = self.cache.mesh_corners.get(mi).map(Vec::as_slice).unwrap_or_default();
+            let wanted = self.mesh_wanted.get(mi).copied().unwrap_or(true) && !corners.is_empty();
+            if wanted {
+                let len = (m.vertex_count as usize).saturating_mul(2);
+                let off = self.mesh_pos_off.get(mi).copied().unwrap_or(0);
+                if let Some(out) = mesh_pos.get_mut(off..off.saturating_add(len)) {
+                    Self::blend_positions(corners, &m.positions, len, out);
+                    Self::add_blend_shapes(
+                        &self.model.parameters,
+                        m,
+                        &self.values,
+                        &self.eps,
+                        &mut shape_corners,
+                        &mut scratch,
+                        out,
+                    );
+                    // own keyforms and blend shapes, then bones, then the parent
+                    self.apply_skin(mi, out);
+                    if let Some(pd) = m.parent_deformer {
+                        self.apply_deformer(pd as usize, out);
+                    }
+                }
+            }
+            if let Some(made) = self.cache.mesh_made.get_mut(mi) {
+                *made = wanted;
+            }
+        }
+
         self.mesh_pos = mesh_pos;
         self.scratch = scratch;
         self.shape_corners = shape_corners;
@@ -1852,6 +1987,10 @@ impl Puppet {
     fn apply_glues(&mut self) {
         let mut corners = core::mem::take(&mut self.corners);
         for g in &self.model.glues {
+            // the other side is wanted too, or not either
+            if !self.mesh_wanted.get(g.art_mesh_a as usize).copied().unwrap_or(false) {
+                continue;
+            }
             let values = &self.values;
             let eps = &self.eps;
             let in_range = blend::corners(
@@ -2956,5 +3095,162 @@ mod tests {
         p.update();
         assert_eq!(p.drawables().count(), 1);
         assert_eq!(p.mesh_geometry(1).map(|m| m.positions), Some(own.as_slice()));
+    }
+
+    /// Four meshes that ParamX moves right, each under a warp of its own that
+    /// ParamX moves down, and a parameter for the opacity of each.
+    fn wardrobe() -> Model {
+        use ayatsuri_format::model::{Deformer, WarpData};
+        let mut model = one_param_model();
+        let (x, mesh) = (model.parameters[0].clone(), model.art_meshes[0].clone());
+        model.art_meshes.clear();
+        let on_x = mesh.binding.clone();
+        for i in 0..4 {
+            model.parameters.push(Parameter { id: format!("ParamOn{i}"), ..x.clone() });
+            model.deformers.push(Deformer {
+                id: format!("W{i}"),
+                parent_part: None,
+                parent_deformer: None,
+                visible: true,
+                enabled: true,
+                binding: on_x.clone(),
+                kind: DeformerKind::Warp(WarpData {
+                    rows: 1,
+                    cols: 1,
+                    quad: false,
+                    opacities: vec![1.0; 2],
+                    positions: vec![
+                        0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 2.0, 2.0, // keyform 0
+                        0.0, 1.0, 2.0, 1.0, 0.0, 3.0, 2.0, 3.0, // keyform 1
+                    ],
+                }),
+                multiply: Vec::new(),
+                screen: Vec::new(),
+                blend_shapes: Vec::new(),
+            });
+            let mut mesh = mesh.clone();
+            mesh.parent_deformer = Some(i);
+            mesh.binding.axes.push(BindingAxis { parameter: i + 1, keys: vec![0.0, 1.0] });
+            mesh.positions = [mesh.positions.as_slice(); 2].concat();
+            mesh.opacities = vec![0.0, 0.0, 1.0, 1.0];
+            mesh.draw_orders = vec![500.0; 4];
+            model.art_meshes.push(mesh);
+        }
+        model
+    }
+
+    /// Shows some of the wardrobe's meshes at a value of ParamX.
+    fn wear(p: &mut Puppet, on: [bool; 4], x: f32) {
+        p.set_value(0, x);
+        for (i, on) in on.into_iter().enumerate() {
+            p.set_value(i + 1, f32::from(on));
+        }
+        p.update();
+    }
+
+    fn corner_of(p: &Puppet, mesh: usize) -> Option<[f32; 2]> {
+        p.mesh_geometry(mesh)?.positions.first_chunk().copied()
+    }
+
+    #[test]
+    fn only_what_is_seen_is_moved() {
+        let mut p = Puppet::new(wardrobe());
+        p.set_only_seen(true);
+        p.follow_mesh(3);
+        // the mesh is in the 2 wide warp's own space
+        let half = [1.0, 0.5];
+        wear(&mut p, [true, false, false, false], 0.5);
+        assert_eq!(corner_of(&p, 0), Some(half));
+        assert_eq!(corner_of(&p, 1), Some([0.0; 2]));
+        assert_eq!(corner_of(&p, 3), Some(half));
+        assert_eq!(p.drawables().count(), 4);
+        // shown again without anything else that changes, and then left there
+        wear(&mut p, [true, true, false, false], 0.5);
+        assert_eq!(corner_of(&p, 1), Some(half));
+        wear(&mut p, [true, false, false, false], 1.0);
+        assert_eq!(corner_of(&p, 1), Some(half));
+        // all of them again
+        p.set_only_seen(false);
+        p.update();
+        assert_eq!(corner_of(&p, 1), Some([2.0, 1.0]));
+        assert_eq!(corner_of(&p, 2), Some([2.0, 1.0]));
+    }
+
+    #[test]
+    fn what_a_seen_mesh_needs_is_moved_with_it() {
+        use ayatsuri_format::model::{ColorBlend, Glue, Offscreen, Part};
+        let clear = [false; 4];
+        let only_first = [true, false, false, false];
+        let is_moved = |model: &Model, on: [bool; 4]| {
+            let mut p = Puppet::new(model.clone());
+            p.set_only_seen(true);
+            wear(&mut p, on, 0.5);
+            [0, 1, 2, 3].map(|mesh| corner_of(&p, mesh) != Some([0.0; 2]))
+        };
+        assert_eq!(is_moved(&wardrobe(), clear), clear);
+        assert_eq!(is_moved(&wardrobe(), only_first), only_first);
+
+        // what clips it, hidden or not
+        let mut model = wardrobe();
+        model.art_meshes[0].masks = vec![1, 2];
+        model.art_meshes[2].visible = false;
+        assert_eq!(is_moved(&model, only_first), [true, true, true, false]);
+        assert_eq!(is_moved(&model, clear), clear);
+
+        // what it is glued to, through another too
+        let mut model = wardrobe();
+        let glue = |art_mesh_a, art_mesh_b| Glue {
+            id: String::new(),
+            binding: Binding::default(),
+            art_mesh_a,
+            art_mesh_b,
+            intensities: vec![1.0],
+            weights: vec![0.5, 0.5],
+            indices: vec![0, 0],
+            blend_shapes: Vec::new(),
+        };
+        model.glues = vec![glue(3, 2), glue(2, 0)];
+        assert_eq!(is_moved(&model, only_first), [true, false, true, true]);
+        assert_eq!(is_moved(&model, clear), clear);
+
+        // what clears the picture beneath it, even while it is clear itself
+        let mut model = wardrobe();
+        model.art_meshes[1].blend = Blend { color: ColorBlend::Normal, alpha: AlphaBlend::Out };
+        assert_eq!(is_moved(&model, clear), [false, true, false, false]);
+
+        // what clips a layer
+        let mut model = wardrobe();
+        model.parts.push(Part {
+            id: String::new(),
+            parent_part: None,
+            visible: true,
+            enabled: true,
+            binding: Binding::default(),
+            draw_orders: vec![500.0],
+            offscreen: Some(Offscreen {
+                masks: vec![3],
+                inverted: false,
+                blend: Blend::default(),
+                opacities: vec![1.0],
+            }),
+            blend_shapes: Vec::new(),
+        });
+        assert_eq!(is_moved(&model, clear), [false, false, false, true]);
+    }
+
+    #[test]
+    fn a_parent_listed_after_its_child_is_moved_with_it() {
+        let mut model = wardrobe();
+        model.deformers[0].parent_deformer = Some(2);
+        model.deformers[2].parent_deformer = Some(1);
+        let mut all = Puppet::new(model.clone());
+        let mut seen = Puppet::new(model);
+        seen.set_only_seen(true);
+        // in this order it takes a few updates to settle
+        for _ in 0..4 {
+            wear(&mut all, [true, false, false, false], 1.0);
+            wear(&mut seen, [true, false, false, false], 1.0);
+        }
+        assert_eq!(corner_of(&seen, 0), corner_of(&all, 0));
     }
 }
