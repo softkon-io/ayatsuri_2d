@@ -1707,10 +1707,14 @@ impl Puppet {
             if let Some(pd) = m.parent_deformer {
                 enabled = enabled && self.def_enabled.get(pd as usize).copied().unwrap_or(true);
             }
-            if enabled {
+            // a hidden mesh that clips others still needs geometry; its own
+            // binding decides whether there is anything to blend
+            let clips = self.mask_source.get(mi).copied().unwrap_or(false);
+            corners.clear();
+            if enabled || clips {
                 let values = &self.values;
                 let eps = &self.eps;
-                enabled = blend::corners(
+                enabled &= blend::corners(
                     &m.binding,
                     |p| values.get(p).copied().unwrap_or(0.0),
                     |p| eps.get(p).copied().unwrap_or((0.001, 0.0015)),
@@ -1736,11 +1740,7 @@ impl Puppet {
                 if let Some(o) = self.mesh_opacity.get_mut(mi) {
                     *o = 0.0;
                 }
-                // a hidden mesh that clips others still needs geometry; its
-                // own binding decides whether there is anything to blend
-                let needed =
-                    self.mask_source.get(mi).copied().unwrap_or(false) && !corners.is_empty();
-                if !needed {
+                if corners.is_empty() {
                     if let Some(made) = self.cache.mesh_made.get_mut(mi) {
                         *made = false;
                     }
@@ -2927,5 +2927,34 @@ mod tests {
             full.set_mesh_visible(0, on);
             check(&mut cached, &mut full);
         }
+    }
+
+    #[test]
+    fn a_mask_in_a_hidden_part_keeps_its_own_shape() {
+        use ayatsuri_format::model::Part;
+        // the second mesh, which nothing moves, clips the first
+        let mut model = one_param_model();
+        let mut mask = model.art_meshes[0].clone();
+        mask.binding = Binding::default();
+        mask.positions.truncate(6);
+        mask.parent_part = Some(0);
+        model.art_meshes[0].masks = vec![1];
+        model.art_meshes.push(mask);
+        model.parts.push(Part {
+            id: String::new(),
+            parent_part: None,
+            visible: false,
+            enabled: true,
+            binding: Binding::default(),
+            draw_orders: vec![500.0],
+            offscreen: None,
+            blend_shapes: Vec::new(),
+        });
+        let own = model.art_meshes[1].positions.clone();
+        let mut p = Puppet::new(model);
+        p.set_value(0, 0.5);
+        p.update();
+        assert_eq!(p.drawables().count(), 1);
+        assert_eq!(p.mesh_geometry(1).map(|m| m.positions), Some(own.as_slice()));
     }
 }

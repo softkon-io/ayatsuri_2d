@@ -6,6 +6,8 @@
   other art that a parameter swaps in lost its blend shapes when its keys
   leave out the parameter's default, so parts coloured by them stayed
   black. They work now, in the editor and in the runtime.
+- **Masks in a hidden part keep their shape.** They were blended with the
+  weights of the art mesh before them.
 
 ## 0.6.6 (2026-12-21)
 ### Added
